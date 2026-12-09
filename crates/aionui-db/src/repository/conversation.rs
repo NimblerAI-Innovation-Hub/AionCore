@@ -117,6 +117,28 @@ pub trait IConversationRepository: Send + Sync {
         Ok(None)
     }
 
+    /// Returns the persisted assistant snapshots of the given conversations
+    /// that belong to the user, in no particular order. A conversation
+    /// without a snapshot is absent from the result.
+    ///
+    /// Lets a list page read its snapshots once instead of once per row.
+    /// Defaults to one [`Self::get_assistant_snapshot`] call per id, so the
+    /// repository stubs in this workspace keep answering from their own
+    /// single-row lookup.
+    async fn list_assistant_snapshots(
+        &self,
+        user_id: &str,
+        conversation_ids: &[String],
+    ) -> Result<Vec<ConversationAssistantSnapshotRow>, DbError> {
+        let mut rows = Vec::new();
+        for conversation_id in conversation_ids {
+            if let Some(row) = self.get_assistant_snapshot(user_id, conversation_id).await? {
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
+
     /// Inserts or updates a persisted assistant snapshot for a conversation.
     async fn upsert_assistant_snapshot(
         &self,

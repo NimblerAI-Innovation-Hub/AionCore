@@ -970,6 +970,30 @@ impl ConversationService {
         Ok(())
     }
 
+    /// Same result as [`Self::assistant_identity_from_snapshot`], reusing the
+    /// identity already built during this list call for the same assistant,
+    /// agent and source. Those three snapshot fields are everything the
+    /// identity is derived from, so a page costs one agent-metadata read and
+    /// one definition read per distinct assistant instead of per conversation.
+    async fn cached_assistant_identity(
+        &self,
+        user_id: &str,
+        snapshot: &ConversationAssistantSnapshotRow,
+        cache: &mut HashMap<(String, String, String), aionui_api_types::ConversationAssistantIdentityResponse>,
+    ) -> Result<aionui_api_types::ConversationAssistantIdentityResponse, ConversationError> {
+        let key = (
+            snapshot.assistant_id.clone(),
+            snapshot.agent_id.clone(),
+            snapshot.assistant_source.clone(),
+        );
+        if let Some(identity) = cache.get(&key) {
+            return Ok(identity.clone());
+        }
+        let identity = self.assistant_identity_from_snapshot(user_id, snapshot).await?;
+        cache.insert(key, identity.clone());
+        Ok(identity)
+    }
+
     async fn assistant_identity_from_snapshot(
         &self,
         user_id: &str,
@@ -2220,6 +2244,22 @@ impl ConversationService {
 
         let result = self.conversation_repo.list_paginated(user_id, &filters).await?;
 
+        // Read once per call, not once per row: the auto-inject names come
+        // from an installation-wide skill catalog read, so every row would get
+        // the same answer while taking a pool connection each time.
+        let auto_inject = self.skill_resolver.auto_inject_names().await;
+        // Likewise the assistant snapshots: one read for the page instead of
+        // a point lookup per row.
+        let conversation_ids: Vec<String> = result.items.iter().map(|row| row.id.clone()).collect();
+        let mut snapshots: HashMap<String, ConversationAssistantSnapshotRow> = self
+            .conversation_repo
+            .list_assistant_snapshots(user_id, &conversation_ids)
+            .await?
+            .into_iter()
+            .map(|snapshot| (snapshot.conversation_id.clone(), snapshot))
+            .collect();
+        let mut identities = HashMap::new();
+
         // Tolerate per-row deserialization failures — a single legacy row
         // (e.g. an abandoned agent_type='gemini' conversation post-migration)
         // must not take down the whole listing. Skip-and-log is the
@@ -2238,10 +2278,16 @@ impl ConversationService {
                     continue;
                 }
             };
-            self.backfill_extra_inplace(user_id, &row_id, &mut extra).await;
+            self.backfill_extra_with_auto_inject(user_id, &row_id, &mut extra, &auto_inject)
+                .await;
             match row_to_response_with_extra(row, extra, &self.workspace_root) {
                 Ok(mut resp) => {
-                    self.attach_assistant_identity(user_id, &mut resp).await?;
+                    if let Some(snapshot) = snapshots.remove(&row_id) {
+                        resp.assistant = Some(
+                            self.cached_assistant_identity(user_id, &snapshot, &mut identities)
+                                .await?,
+                        );
+                    }
                     items.push(resp);
                 }
                 Err(err) => warn!(
@@ -4973,7 +5019,20 @@ impl ConversationService {
     /// failure.
     async fn backfill_extra_inplace(&self, user_id: &str, conversation_id: &str, extra: &mut serde_json::Value) {
         let auto_inject = self.skill_resolver.auto_inject_names().await;
-        let mut mutated = backfill_skills_if_missing(extra, &auto_inject);
+        self.backfill_extra_with_auto_inject(user_id, conversation_id, extra, &auto_inject)
+            .await;
+    }
+
+    /// [`Self::backfill_extra_inplace`] with the auto-inject names supplied by
+    /// the caller, so a list call resolves them once for the whole page.
+    async fn backfill_extra_with_auto_inject(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        extra: &mut serde_json::Value,
+        auto_inject: &[String],
+    ) {
+        let mut mutated = backfill_skills_if_missing(extra, auto_inject);
         mutated |= backfill_cron_job_id_alias(extra);
         if !mutated {
             return;
