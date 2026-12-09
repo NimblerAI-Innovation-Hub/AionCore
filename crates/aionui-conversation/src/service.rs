@@ -2248,6 +2248,16 @@ impl ConversationService {
         // from an installation-wide skill catalog read, so every row would get
         // the same answer while taking a pool connection each time.
         let auto_inject = self.skill_resolver.auto_inject_names().await;
+        // Likewise the assistant snapshots: one read for the page instead of
+        // a point lookup per row.
+        let conversation_ids: Vec<String> = result.items.iter().map(|row| row.id.clone()).collect();
+        let mut snapshots: HashMap<String, ConversationAssistantSnapshotRow> = self
+            .conversation_repo
+            .list_assistant_snapshots(user_id, &conversation_ids)
+            .await?
+            .into_iter()
+            .map(|snapshot| (snapshot.conversation_id.clone(), snapshot))
+            .collect();
         let mut identities = HashMap::new();
 
         // Tolerate per-row deserialization failures — a single legacy row
@@ -2272,7 +2282,7 @@ impl ConversationService {
                 .await;
             match row_to_response_with_extra(row, extra, &self.workspace_root) {
                 Ok(mut resp) => {
-                    if let Some(snapshot) = self.conversation_repo.get_assistant_snapshot(user_id, &row_id).await? {
+                    if let Some(snapshot) = snapshots.remove(&row_id) {
                         resp.assistant = Some(
                             self.cached_assistant_identity(user_id, &snapshot, &mut identities)
                                 .await?,

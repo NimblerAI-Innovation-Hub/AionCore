@@ -286,6 +286,14 @@ async fn t1_3b_create_persists_available_locale_fallback_rule_in_assistant_snaps
         r#"["override-disabled"]"#
     );
     assert_eq!(updated_preference.last_mcp_ids, r#"["override-mcp"]"#);
+
+    // The list reads the page's assistant snapshots in one query; the
+    // conversation must still carry its assistant identity there.
+    let list_resp = app.oneshot(get_with_token("/api/conversations", &token)).await.unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json = body_json(list_resp).await;
+    assert_eq!(list_json["data"]["items"][0]["id"], data["id"]);
+    assert_eq!(list_json["data"]["items"][0]["assistant"]["id"], assistant_id);
 }
 
 #[tokio::test]

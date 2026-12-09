@@ -673,6 +673,32 @@ impl IConversationRepository for SqliteConversationRepository {
         Ok(row)
     }
 
+    async fn list_assistant_snapshots(
+        &self,
+        user_id: &str,
+        conversation_ids: &[String],
+    ) -> Result<Vec<ConversationAssistantSnapshotRow>, DbError> {
+        let mut rows = Vec::new();
+        // Same query as `get_assistant_snapshot` with an id list. Batched so
+        // the bind count stays under SQLite's variable limit however large
+        // the requested page is.
+        for chunk in conversation_ids.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT s.* FROM conversation_assistant_snapshots s \
+                 INNER JOIN conversations c ON c.id = s.conversation_id \
+                 WHERE c.user_id = ? AND s.conversation_id IN ({placeholders})"
+            );
+            let mut query = sqlx::query_as::<_, ConversationAssistantSnapshotRow>(&sql);
+            query = query.bind(user_id);
+            for conversation_id in chunk {
+                query = query.bind(conversation_id);
+            }
+            rows.extend(query.fetch_all(&self.pool).await?);
+        }
+        Ok(rows)
+    }
+
     async fn upsert_assistant_snapshot(
         &self,
         user_id: &str,
